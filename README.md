@@ -15,6 +15,7 @@
 - 支持 `domain.conf` 精确域名、后缀、关键词、TLD 规则。
 - 支持 `-ipv4_pass_through true|false`：目标只有 IPv4 时是否回落到本机默认 IPv4 出站。
 - 支持 `-w ip.conf` 入站 IP 白名单，作用于 SOCKS5、SNI Proxy 与 DNS UDP 三个入口；支持单 IP 与 CIDR、IPv4 与 IPv6 混写。
+- 支持 sticky session（`proxy` 模式）：在 SOCKS5 用户名或密码中追加 `-session-<id>`，同一 `id` 的所有请求会绑定到同一个固定的 IPv6 出口地址，空闲 `--session-ttl` 秒后过期。
 
 ## 重要系统要求
 
@@ -105,7 +106,7 @@ target/release/ipv6-pool-proxy
 ## 命令行参数
 
 ```text
-Usage: ipv6-pool-proxy -m proxy|dns -l <addr:port> [-l <addr:port> ...] -u user:pass -p 2001:470:19:226::/64 [-c domain.conf] [-ipv4_pass_through true|false] [-w ip.conf]
+Usage: ipv6-pool-proxy -m proxy|dns -l <addr:port> [-l <addr:port> ...] -u user:pass -p 2001:470:19:226::/64 [-c domain.conf] [-ipv4_pass_through true|false] [-w ip.conf] [--session-ttl 600]
 ```
 
 参数说明：
@@ -119,7 +120,32 @@ Usage: ipv6-pool-proxy -m proxy|dns -l <addr:port> [-l <addr:port> ...] -u user:
 | `-c`, `--config` | 二进制同目录下的 `domain.conf` | `dns` 模式域名规则文件路径。 |
 | `-ipv4_pass_through`, `--ipv4_pass_through` | `false` | 当目标只有 IPv4 时，是否回落到本机默认 IPv4 出站。 |
 | `-w`, `--whitelist` | 无 | 入站 IP 白名单文件路径。未传时不启用白名单（允许所有 IP 连入）；传了则只放行命中的来源 IP。 |
+| `--session-ttl` | `600` | sticky session（`proxy` 模式）映射的空闲存活时间，单位秒。同一 session 的出口 IPv6 会在最后一次使用后保留该时长，之后过期并在下次复用时重新随机分配。 |
 | `-h`, `--help` | 无 | 显示帮助信息。 |
+
+### sticky session（固定出口）
+
+默认情况下，`proxy` 模式每条连接都从子网中随机选一个 IPv6 地址出站。若希望某一批请求固定使用同一个出口 IP（例如需要会话保持的站点），可使用 sticky session：
+
+- 前提：已通过 `-u user:pass` 开启认证（session 标记依附在凭证上，无认证模式下客户端不发送用户名，无法携带 session）。
+- 用法：在**用户名或密码**中追加 `-session-<id>`，`<id>` 为任意自定义字符串。`-session-` 之前的部分仍需与配置的用户名/密码完全一致。
+  - 用户名携带：用户名填 `alice-session-abc123`，密码填 `secret`。
+  - 密码携带：用户名填 `alice`，密码填 `secret-session-abc123`。
+  - 两者都带时以用户名中的 session 为准。
+- 行为：同一 `<id>` 的所有请求都绑定到同一个随机 IPv6 出口地址；不带 `-session-` 的请求维持“每连接随机”行为。
+- 过期：映射为纯内存维护（单进程，无需 Redis 等外部依赖）；某个 session 连续空闲超过 `--session-ttl` 秒后被清理，下次复用同一 `<id>` 会重新随机分配一个新出口。
+
+```bash
+# 开启认证 + 默认 600s session TTL
+./ipv6-pool-proxy -m proxy -l 0.0.0.0:1080 -u alice:secret -p 2001:db8:1234:5678::/64
+
+# 客户端（curl）用户名携带 session，两次请求走同一个 v6 出口
+curl -x socks5h://alice-session-abc123:secret@127.0.0.1:1080 https://ifconfig.co/ip
+curl -x socks5h://alice-session-abc123:secret@127.0.0.1:1080 https://ifconfig.co/ip
+
+# 换一个 session id，则分配另一个 v6 出口
+curl -x socks5h://alice-session-def456:secret@127.0.0.1:1080 https://ifconfig.co/ip
+```
 
 ### 多监听地址与双栈
 

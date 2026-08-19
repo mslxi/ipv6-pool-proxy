@@ -1,11 +1,12 @@
 use arc_swap::ArcSwap;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::signal::unix::{signal, SignalKind};
@@ -33,6 +34,12 @@ const COPY_BUF_SIZE: usize = 16 * 1024;         // fallback path only (non-Linux
 // 32k conns * ~2 splice pipes stays well under a few GB.
 const DEFAULT_MAX_CONNS: usize = 32_768;        // in-flight TCP handlers (SOCKS5 + SNI)
 const DEFAULT_MAX_DNS: usize = 16_384;          // in-flight UDP DNS workers
+// Idle lifetime of a sticky session -> outbound IPv6 mapping. Same session tag
+// keeps the same exit IP until it goes idle this long, then rotates.
+const DEFAULT_SESSION_TTL_SECS: u64 = 600;
+// Marker that introduces a sticky-session id inside the SOCKS5 username or
+// password, e.g. `alice-session-abc123`.
+const SESSION_MARKER: &[u8] = b"-session-";
 const ACCEPT_BACKOFF_MAX_MS: u64 = 1000;
 // TLS record payload max is 16384; ClientHello sits in one record.
 const MAX_CLIENT_HELLO_LEN: usize = 16 * 1024 + 5;
@@ -52,6 +59,8 @@ struct Config {
     // Admission-control caps; sized to host RAM to bound worst-case memory.
     max_conns: usize,
     max_dns: usize,
+    // Sticky-session table: session id (from SOCKS5 user/pass) -> fixed v6 exit.
+    sessions: SessionStore,
     // File-backed state that can change at runtime via SIGHUP. Hot-path code
     // does config.hot.load() once per task; reload is lock-free via ArcSwap.
     hot: ArcSwap<HotConfig>,
@@ -228,6 +237,88 @@ impl Ipv6Prefix {
     }
 }
 
+// Sticky-session table. Maps an opaque session id (carried in the SOCKS5
+// username or password) to a fixed outbound IPv6 address so every request
+// tagged with the same session leaves from the same IP. Kept in-process on
+// purpose: the outbound pool is a random /64, not a finite resource that needs
+// cross-node coordination, so a local map is sufficient. Entries expire after
+// an idle TTL to bound memory and let a reused tag rotate to a fresh IP.
+#[derive(Debug)]
+struct SessionStore {
+    ttl: Duration,
+    map: Mutex<HashMap<Vec<u8>, SessionEntry>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionEntry {
+    addr: Ipv6Addr,
+    last_seen: Instant,
+}
+
+impl SessionStore {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    // Return the address pinned to `session`, assigning a fresh random one on
+    // first sight or once the previous mapping has gone idle past the TTL.
+    fn get_or_assign(&self, session: &[u8], prefix: Ipv6Prefix) -> Ipv6Addr {
+        let now = Instant::now();
+        let mut map = self.map.lock().unwrap();
+        if let Some(entry) = map.get_mut(session) {
+            if now.duration_since(entry.last_seen) < self.ttl {
+                entry.last_seen = now;
+                return entry.addr;
+            }
+        }
+        let addr = prefix.random_addr();
+        map.insert(
+            session.to_vec(),
+            SessionEntry {
+                addr,
+                last_seen: now,
+            },
+        );
+        addr
+    }
+
+    // Drop entries idle longer than the TTL so a burst of one-off sessions
+    // cannot grow the table without bound. Called periodically.
+    fn sweep(&self) {
+        let now = Instant::now();
+        let ttl = self.ttl;
+        self.map
+            .lock()
+            .unwrap()
+            .retain(|_, e| now.duration_since(e.last_seen) < ttl);
+    }
+}
+
+// Split a session id off a credential field. Convention: the field is
+// `<base>-session-<id>`; everything after the first `-session-` is the session
+// id, and the part before it is the real credential that must still
+// authenticate. Returns (base, session_id?).
+fn split_session(field: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match find_subslice(field, SESSION_MARKER) {
+        Some(pos) => {
+            let session = &field[pos + SESSION_MARKER.len()..];
+            let session = if session.is_empty() { None } else { Some(session) };
+            (&field[..pos], session)
+        }
+        None => (field, None),
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 fn prefix_mask(prefix_len: u8) -> u128 {
     if prefix_len == 0 {
         0
@@ -377,6 +468,7 @@ fn parse_args() -> std::io::Result<Config> {
     let mut whitelist_path: Option<PathBuf> = None;
     let mut max_conns = DEFAULT_MAX_CONNS;
     let mut max_dns = DEFAULT_MAX_DNS;
+    let mut session_ttl = Duration::from_secs(DEFAULT_SESSION_TTL_SECS);
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -458,6 +550,17 @@ fn parse_args() -> std::io::Result<Config> {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| invalid_input("--max-dns must be a positive integer"))?;
             }
+            "--session-ttl" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invalid_input("missing value for --session-ttl"))?;
+                let secs = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid_input("--session-ttl must be a positive integer (seconds)"))?;
+                session_ttl = Duration::from_secs(secs);
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -536,6 +639,7 @@ fn parse_args() -> std::io::Result<Config> {
         whitelist_path,
         max_conns,
         max_dns,
+        sessions: SessionStore::new(session_ttl),
         hot: ArcSwap::from_pointee(HotConfig {
             domain_rules,
             whitelist,
@@ -571,18 +675,29 @@ fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 fn print_usage() {
     println!(
         "Usage: ipv6-pool-proxy -m proxy|dns -l <addr:port> [-l <addr:port> ...] [-s <addr:port> ...] -u user:pass -p 2001:470:19:226::/64 [-c domain.conf] [-ipv4_pass_through true|false] [-w ip.conf]\n\n\
-Options:\n  -m, --mode <proxy|dns>              Run mode, default: proxy\n  -l, --listen <addr:port>            Listen address (repeat for dual-stack); in proxy mode this is SOCKS5; in dns mode this is DNS UDP + SNI TCP 443. Default: 0.0.0.0:1080\n  -s, --socks5 <addr:port>            Additional SOCKS5 listener (repeatable); can be combined with dns mode to run SOCKS5 + DNS simultaneously\n  -u, --user <user:pass>              Enable SOCKS5 username/password authentication (applies to both -l in proxy mode and -s anywhere)\n  -p, --prefix <ipv6/cidr>            Required outbound random IPv6 CIDR, e.g. 2001:470:19:226::/64\n  -c, --config <path>                 dns mode domain.conf path, default: domain.conf next to binary\n  -ipv4_pass_through <true|false>     Fallback to local default IPv4 outbound when target only has IPv4, default: false\n  -w, --whitelist <path>              Inbound IP whitelist file; if omitted, all IPs are allowed\n  --max-conns <n>                     Max in-flight TCP connections (SOCKS5 + SNI), default: 32768\n  --max-dns <n>                       Max in-flight UDP DNS workers, default: 16384\n\n\
+Options:\n  -m, --mode <proxy|dns>              Run mode, default: proxy\n  -l, --listen <addr:port>            Listen address (repeat for dual-stack); in proxy mode this is SOCKS5; in dns mode this is DNS UDP + SNI TCP 443. Default: 0.0.0.0:1080\n  -s, --socks5 <addr:port>            Additional SOCKS5 listener (repeatable); can be combined with dns mode to run SOCKS5 + DNS simultaneously\n  -u, --user <user:pass>              Enable SOCKS5 username/password authentication (applies to both -l in proxy mode and -s anywhere)\n  -p, --prefix <ipv6/cidr>            Required outbound random IPv6 CIDR, e.g. 2001:470:19:226::/64\n  -c, --config <path>                 dns mode domain.conf path, default: domain.conf next to binary\n  -ipv4_pass_through <true|false>     Fallback to local default IPv4 outbound when target only has IPv4, default: false\n  -w, --whitelist <path>              Inbound IP whitelist file; if omitted, all IPs are allowed\n  --max-conns <n>                     Max in-flight TCP connections (SOCKS5 + SNI), default: 32768\n  --max-dns <n>                       Max in-flight UDP DNS workers, default: 16384\n  --session-ttl <seconds>             Idle lifetime of a sticky session -> v6 exit mapping, default: 600\n\n\
 Dual-stack listen example:\n  ipv6-pool-proxy -m dns -l 1.2.3.4:53 -l [2001:db8::1]:53 -p 2001:db8:abcd::/48 -c domain.conf\n  (A query hits the v4 socket and gets A; AAAA hits the v6 socket and gets AAAA; cross-stack queries return empty NOERROR (NODATA))\n\n\
 SOCKS5 + DNS together:\n  ipv6-pool-proxy -m dns -l 1.2.3.4:53 -s 0.0.0.0:1080 -u alice:secret -p 2001:db8:abcd::/48 -c domain.conf\n  (DNS+SNI on :53/:443 plus a SOCKS5 listener on :1080 with password auth, all sharing the same IPv6 outbound pool)\n\n\
+Sticky session (fixed v6 exit per session):\n  Requires -u auth. Append `-session-<id>` to the SOCKS5 username or password, e.g. user `alice-session-abc123` pass `secret`.\n  Requests sharing the same <id> reuse one random v6 address until idle for --session-ttl seconds; no tag means a fresh random exit per connection.\n\n\
 domain.conf examples:\n  google.com                 Hijack exact domain only\n  suffix:google.com          Hijack domain and all subdomains\n  keyword:google             Hijack domains containing keyword\n  tld:com                    Hijack all domains with this suffix\n\n\
 ip.conf examples:\n  1.1.1.1                    Single IPv4\n  1.1.1.0/24                 IPv4 CIDR\n  ::1                        Single IPv6\n  2001:db8::/32              IPv6 CIDR\n  # comments after '#' are ignored"
     );
 }
 
-async fn connect_target(target: TargetAddr, prefix: Ipv6Prefix, ipv4_pass_through: bool) -> std::io::Result<TcpStream> {
+async fn connect_target(
+    target: TargetAddr,
+    prefix: Ipv6Prefix,
+    ipv4_pass_through: bool,
+    pinned: Option<Ipv6Addr>,
+) -> std::io::Result<TcpStream> {
     let target_addr = resolve_target(target).await?;
     match target_addr.ip() {
-        IpAddr::V6(_) => connect_from_random_ipv6(target_addr, prefix).await,
+        IpAddr::V6(_) => {
+            // A sticky session pins the source; otherwise pick a fresh random
+            // address from the pool for this connection.
+            let local_ip = pinned.unwrap_or_else(|| prefix.random_addr());
+            connect_from_ipv6(target_addr, local_ip).await
+        }
         IpAddr::V4(_) if ipv4_pass_through => {
             let stream = TcpStream::connect(target_addr).await?;
             stream.set_nodelay(true)?;
@@ -611,8 +726,7 @@ async fn resolve_target(target: TargetAddr) -> std::io::Result<SocketAddr> {
     }
 }
 
-async fn connect_from_random_ipv6(target_addr: SocketAddr, prefix: Ipv6Prefix) -> std::io::Result<TcpStream> {
-    let local_ip = prefix.random_addr();
+async fn connect_from_ipv6(target_addr: SocketAddr, local_ip: Ipv6Addr) -> std::io::Result<TcpStream> {
     let socket = TcpSocket::new_v6()?;
     socket.set_reuseaddr(true)?;
     socket.bind(SocketAddr::new(IpAddr::V6(local_ip), 0))?;
@@ -633,17 +747,24 @@ async fn connect_direct(target: TargetAddr) -> std::io::Result<TcpStream> {
 async fn handle_client(mut client: TcpStream, config: Arc<Config>) -> std::io::Result<()> {
     // Bound the entire SOCKS5 negotiation to a single timeout so slow / dead
     // peers cannot park a socket indefinitely.
-    let target = timeout(HANDSHAKE_TIMEOUT, async {
-        socks5_handshake(&mut client, config.auth.as_ref()).await?;
-        read_socks5_request(&mut client).await
+    let (session, target) = timeout(HANDSHAKE_TIMEOUT, async {
+        let session = socks5_handshake(&mut client, config.auth.as_ref()).await?;
+        let target = read_socks5_request(&mut client).await?;
+        Ok::<_, Error>((session, target))
     })
     .await
     .map_err(|_| Error::new(ErrorKind::TimedOut, "socks5 handshake timeout"))??;
 
+    // A session tag pins this client to a fixed v6 exit; without one each
+    // connection draws a fresh random address from the pool.
+    let pinned = session
+        .as_deref()
+        .map(|s| config.sessions.get_or_assign(s, config.prefix));
+
     // SOCKS5 is an explicit proxy: every connection routes through the
     // random IPv6 pool, regardless of dns-mode domain rules (those only
     // gate the SNI proxy's hijack path).
-    let connect_fut = connect_target(target, config.prefix, config.ipv4_pass_through);
+    let connect_fut = connect_target(target, config.prefix, config.ipv4_pass_through, pinned);
     match timeout(CONNECT_TIMEOUT, connect_fut).await {
         Ok(Ok(mut remote)) => {
             send_socks5_reply(&mut client, 0x00).await?;
@@ -662,7 +783,10 @@ async fn handle_client(mut client: TcpStream, config: Arc<Config>) -> std::io::R
     }
 }
 
-async fn socks5_handshake(client: &mut TcpStream, auth: Option<&Auth>) -> std::io::Result<()> {
+async fn socks5_handshake(
+    client: &mut TcpStream,
+    auth: Option<&Auth>,
+) -> std::io::Result<Option<Vec<u8>>> {
     // Read VER + NMETHODS in one syscall, then methods in one more — instead
     // of N+2 individual reads.
     let mut head = [0u8; 2];
@@ -692,12 +816,16 @@ async fn socks5_handshake(client: &mut TcpStream, auth: Option<&Auth>) -> std::i
                 client.write_all(&[0x05, 0xff]).await?;
                 return Err(Error::new(ErrorKind::PermissionDenied, "client does not support no-auth mode"));
             }
-            client.write_all(&[0x05, 0x00]).await
+            client.write_all(&[0x05, 0x00]).await?;
+            Ok(None)
         }
     }
 }
 
-async fn username_password_auth(client: &mut TcpStream, auth: &Auth) -> std::io::Result<()> {
+async fn username_password_auth(
+    client: &mut TcpStream,
+    auth: &Auth,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
     if head[0] != 0x01 {
@@ -714,10 +842,14 @@ async fn username_password_auth(client: &mut TcpStream, auth: &Auth) -> std::io:
     let mut pbuf = [0u8; 255];
     client.read_exact(&mut pbuf[..plen]).await?;
 
-    let username = &ubuf[..ulen];
-    let password = &pbuf[..plen];
-    if username == auth.username.as_slice() && password == auth.password.as_slice() {
-        client.write_all(&[0x01, 0x00]).await
+    // A session tag may ride along in either field as `<base>-session-<id>`;
+    // the base part still has to match the configured credential.
+    let (user_base, user_session) = split_session(&ubuf[..ulen]);
+    let (pass_base, pass_session) = split_session(&pbuf[..plen]);
+    if user_base == auth.username.as_slice() && pass_base == auth.password.as_slice() {
+        client.write_all(&[0x01, 0x00]).await?;
+        // Username tag wins if both fields carry one.
+        Ok(user_session.or(pass_session).map(<[u8]>::to_vec))
     } else {
         client.write_all(&[0x01, 0x01]).await?;
         Err(Error::new(ErrorKind::PermissionDenied, "invalid username or password"))
@@ -1138,6 +1270,7 @@ async fn handle_sni_connection(mut client: TcpStream, config: Arc<Config>) -> st
                 TargetAddr::Domain(target_domain.clone(), 443),
                 config.prefix,
                 config.ipv4_pass_through,
+                None,
             )
             .await
         } else {
@@ -1315,7 +1448,7 @@ async fn main() -> std::io::Result<()> {
     };
 
     println!(
-        "IPv6 pool proxy starting on [{}], socks5: [{}], mode: {:?}, auth: {}, prefix: {}/{}, ipv4_pass_through: {}, whitelist: {}, max_conns: {}, max_dns: {}",
+        "IPv6 pool proxy starting on [{}], socks5: [{}], mode: {:?}, auth: {}, prefix: {}/{}, ipv4_pass_through: {}, whitelist: {}, max_conns: {}, max_dns: {}, session_ttl: {}s",
         listens_str,
         socks5_str,
         config.mode,
@@ -1325,7 +1458,8 @@ async fn main() -> std::io::Result<()> {
         config.ipv4_pass_through,
         whitelist_state,
         config.max_conns,
-        config.max_dns
+        config.max_dns,
+        config.sessions.ttl.as_secs()
     );
 
     if config.mode == Mode::Dns {
@@ -1342,6 +1476,20 @@ Bind to a specific routable IP per stack.",
     }
 
     spawn_reload_on_sighup(Arc::clone(&config))?;
+
+    // Periodically evict idle sticky-session mappings so the table stays bounded.
+    {
+        let config = Arc::clone(&config);
+        tokio::spawn(async move {
+            let period = config.sessions.ttl.max(Duration::from_secs(1));
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                config.sessions.sweep();
+            }
+        });
+    }
 
     let socks5_sem = Arc::new(Semaphore::new(config.max_conns));
     match config.mode {
